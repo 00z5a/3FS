@@ -440,7 +440,9 @@ impl Engine {
                 let begin = std::time::Instant::now();
                 let mut new_chunk = self.allocators.allocate(
                     Size::from(req.offset + req.length),
-                    self.allow_to_allocate.load(Ordering::Acquire),
+                    // A remove holds a placeholder slot until commit and must
+                    // not be rejected by the disk-full threshold.
+                    req.is_remove || self.allow_to_allocate.load(Ordering::Acquire),
                 )?;
                 let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
                 self.metrics.allocate_times.fetch_add(1, Ordering::AcqRel);
@@ -1621,6 +1623,40 @@ mod tests {
         let checksum = crc32c::crc32c(data);
         let err = engine.write(b"chunk", data, 0, checksum).unwrap_err();
         assert!(matches!(err, Error::NoSpace));
+    }
+
+    #[test]
+    fn test_remove_missing_chunk_when_allocation_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        };
+        let engine = Engine::open(&config).unwrap();
+
+        // The disk is nearly full and no free 64KiB slot is left.
+        engine.set_allow_to_allocate(false);
+        let data = b"etc";
+        let checksum = crc32c::crc32c(data);
+        let err = engine.write(b"chunk", data, 0, checksum).unwrap_err();
+        assert!(matches!(err, Error::NoSpace));
+
+        // A replica can be asked to remove a chunk it does not have, e.g. when
+        // its predecessor retries a remove that this replica already committed.
+        let mut req = UpdateReq {
+            is_remove: true,
+            update_ver: 2,
+            ..Default::default()
+        };
+        let chunk = engine.update_chunk(b"chunk", &mut req).unwrap();
+        assert!(req.out_non_existent);
+        assert_eq!(req.out_commit_ver, 2);
+        engine.commit_chunk(chunk, true).unwrap();
+
+        assert!(engine.get(b"chunk").unwrap().is_none());
+        assert!(engine.query_uncommitted_chunks(&[]).unwrap().is_empty());
+        assert_eq!(engine.used_size().position_count, 0);
     }
 
     #[test]
